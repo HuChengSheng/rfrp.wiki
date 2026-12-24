@@ -1,123 +1,73 @@
 [Home](https://github.com/HuChengSheng/rfrp/wiki/Home) › Configure › **Accounts and TLS** · [简体中文](https://github.com/HuChengSheng/rfrp/wiki/认证与授权)
 
-[Choose how a client signs in](#choose-how-a-client-signs-in) · [Give one client a single port](#give-one-client-a-single-port) · [Understand the two permission checks](#understand-the-two-permission-checks) · [Choose a certificate and plan renewal](#choose-a-certificate-and-plan-renewal) · [Rotate or revoke a key](#rotate-or-revoke-a-key)
+Native mode enables **TLS 1.3 with automatic certificates** by default—most setups only need `[auth]` tokens with no manual certificate management.
 
-In native mode, give each person or device that needs separate permissions its own tunnel account. The gateway authenticates that account before it accepts a mapping. A dashboard login controls access to the console. It grants no tunnel access.
+## 1. Named tunnel accounts (recommended for multiple clients)
 
-## Choose how a client signs in
+Give each account its own key. Here `enabled = false` in `[auth]` disables global login while `allow_ports` still limits the ports available to all accounts. Removing `token_file` alone is insufficient. The generated configuration uses `token`, and other configurations may use `token_env` or `token_command`. Replace the existing `[auth]` table.
 
-| Situation | Start with | What to provision |
-|---|---|---|
-| A small deployment with no certificate infrastructure | Token and automatic TLS | A different random Connection Key for each account |
-| Clients must verify a gateway DNS name | Token and file-based TLS | A gateway certificate and key, plus a trust root on each client |
-| Managed devices already have certificates | Account mTLS | A trusted client CA and each device's public certificate or fingerprint |
-| An identity provider issues short-lived access tokens | OIDC | An HTTPS issuer, audience, signed subject and a trusted gateway certificate |
+```toml
+# rfrps.toml
+[auth]
+enabled = false
+allow_ports = ["6000-6999"]
 
-Token, mTLS and OIDC accounts can share one TLS 1.3 listener. Choose one method per account. Independent device grants use a separate configuration model. Keep `[[grants]]` and `[auth]` in separate deployments. See [device grants](https://github.com/HuChengSheng/rfrp/blob/v0.2.0/docs/configuration.md#device-grants).
+[auth.users.office]
+token_file = "office.token"
+allow_ports = ["6000-6099"]
 
-## Give one client a single port
+[auth.users.home]
+token_file = "home.token"
+allow_ports = []                # Private-service access only, no public ports
+```
 
-Use rfrp v0.2.0 on both ends. This lab runs on one host with `rfrps`, `rfrpc`, OpenSSL, Python 3 and curl. Work in a new private directory. Generate the two credentials once. Serve the separate `www` directory so that the keys and configuration files stay outside the document root.
+Run once in the gateway configuration directory. Securely copy only the matching key to each client’s configuration directory. Custom keys require at least 16 characters and at most 512 bytes. Avoid digits alone, repeated patterns, leading or trailing whitespace and control characters.
 
 ```sh
 umask 077
-set -C
-openssl rand -base64 32 > office.key
-openssl rand -base64 32 > laptop.key
-mkdir www
-printf 'office online\n' > www/index.html
-python3 -m http.server 8080 --bind 127.0.0.1 --directory www
+openssl rand -base64 32 > office.token
+openssl rand -base64 32 > home.token
 ```
 
-Save the gateway configuration as `rfrps.toml`.
+Select the account with `auth.name`. The `client_id` does not select credentials. Omitting `name` attempts global login, which this gateway rejects.
 
 ```toml
-listen = "127.0.0.1:7443"
-proxy_bind = "127.0.0.1"
-
-[auth]
-# A port ceiling without a credential leaves global login disabled.
-allow_ports = ["6000-6009"]
-
-[auth.users.office]
-token_file = "office.key"
-allow_ports = ["6000"]
-
-[auth.users.laptop]
-token_file = "laptop.key"
-allow_ports = []
-```
-
-Save the client configuration as `rfrpc.toml` in the same directory.
-
-```toml
-server = "127.0.0.1:7443"
-client_id = "office-01"
-
+# office client's rfrpc.toml
 [auth]
 name = "office"
-token_file = "office.key"
-
-[[services]]
-name = "web"
-port = 6000
-target = "127.0.0.1:8080"
+method = "token"
+token_file = "office.token"
 ```
 
-Start the gateway and client in separate terminals from this directory.
+After editing, disabling or rotating an account, preview and apply the update. Replace `PREVIEW_ID` with the ID from the preview.
 
 ```sh
-# Gateway
-rfrps verify -c rfrps.toml && rfrps -c rfrps.toml
-```
-
-```sh
-# Client
-rfrpc verify -c rfrpc.toml && rfrpc -c rfrpc.toml
-```
-
-From another terminal, check the permissions, ownership and traffic path.
-
-```sh
-rfrps usr office -j
-rfrps client -u office
-rfrps proxy -u office
-curl --noproxy '*' -fsS http://127.0.0.1:6000/
-```
-
-Expect `office online`. The `office` account can publish only 6000. The `laptop` account can log in but has no public ports. Private service access requires an explicit rule even for an account with no public ports.
-
-## Understand the two permission checks
-
-The gateway intersects a named account's port list with `auth.allow_ports`. Omitting the account list inherits the gateway range. An empty list denies every public port. Omitting the **gateway** range defaults to 1024–65535. A permitted port must still be free.
-
-An unnamed login requires a credential directly under `[auth]`. To enable it, generate a third key and set `token_file = "global.key"` in that table. Omit `auth.name` on clients using this key. Use `rfrps users --user=` to inspect global access. A named login never falls back to the global key.
-
-Use `client_id` to distinguish running instances. Renaming it cannot change an account's permissions. Clients using the same account share its privileges. For separate hosts, set a reachable gateway `listen` address, update `server` on the client and distribute only that client's credential. Change `proxy_bind` separately if visitors also need remote access.
-
-## Choose a certificate and plan renewal
-
-With the token example, omit `[tls]` on both ends. The gateway creates a 90-day certificate in memory, checks it hourly and rotates it when 30 days remain. The key stays valid across rotations and restarts. The client stores no gateway certificate. The login binds its token proof to the TLS channel. Use a non-sensitive account alias because automatic TLS sends that alias during authentication.
-
-For a known gateway identity, configure [file-based TLS](https://github.com/HuChengSheng/rfrp/blob/v0.2.0/docs/configuration.md#your-own-gateway-certificate). Set `tls.mode = "file"` on both peers, configure `tls.cert_file` and `tls.key_file` on the gateway, and select either `tls.ca_file` or `tls.use_system_ca = true` on the client. Set the top-level `server_name` when the dial address differs from the certificate name.
-
-- **mTLS** adds client authentication. The gateway trusts the client CA through `tls.ca_file` and binds the account to either `cert_file` or `fingerprint`. The client's certificate and private key go under `[auth]`. Keep each private key with its owner. Review the [mixed-account enrollment and renewal example](https://github.com/HuChengSheng/rfrp/blob/v0.2.0/docs/configuration.md#mixed-token-and-mtls-example) before replacing a pinned leaf.
-- **OIDC** requires file-based TLS and multiplexing. Match the signed `sub` in the gateway's account table. Use a JWT access token with `typ=at+jwt` or `application/at+jwt`. The gateway verifies issuer, audience, signature and time. If renewal fails, the original expiry still closes the session. There is no online revocation query. Configure gateway trust and identity provider trust independently using the [gateway template](https://github.com/HuChengSheng/rfrp/blob/v0.2.0/docs/examples/oidc/rfrps.toml) and [client template](https://github.com/HuChengSheng/rfrp/blob/v0.2.0/docs/examples/oidc/rfrpc.toml).
-
-## Rotate or revoke a key
-
-For a file-backed token, install the new value securely on the client and gateway before reloading users. The old session ends on rotation. The client reads its token file again on reconnect. For revocation, replace the contents of the account table with `enabled = false`.
-
-```sh
-rfrps verify -c rfrps.toml
 rfrps reload users --dry-run -j
-# Check data.changes and data.retiredSessions, then substitute data.previewId.
 rfrps reload users --if-preview PREVIEW_ID
-rfrps ev -u office
 ```
 
-If the preview has expired, review a fresh one. Revocation affects all sessions using that account. Check [account and port rules](https://github.com/HuChengSheng/rfrp/blob/v0.2.0/docs/configuration.md#tunnel-accounts) before restoring or reusing a name.
+## 2. Custom gateway TLS certificate
 
----
+To pin your own gateway certificate or CA, add `[tls]` on both ends (see [Your own gateway certificate](https://github.com/HuChengSheng/rfrp/blob/main/docs/configuration.md#your-own-gateway-certificate)):
 
-**Related guides**　[Deployment security checklist](https://github.com/HuChengSheng/rfrp/wiki/Security) · [Live configuration changes](https://github.com/HuChengSheng/rfrp/wiki/Live-Changes) · [Private services and virtual networks](https://github.com/HuChengSheng/rfrp/wiki/Private-Access)
+```toml
+# rfrps.toml
+[tls]
+mode = "file"
+cert_file = "gateway.crt"
+key_file = "gateway.key"
+
+```
+
+```toml
+# rfrpc.toml (set top-level server_name = "gateway.example.net" if dialing by IP)
+[tls]
+mode = "file"
+ca_file = "issuer.pem"          # Or use_system_ca = true for public CAs
+```
+
+## 3. Mutual TLS (mTLS) & OIDC
+
+- **Mixed Token + mTLS accounts**: Issue client certificates via `rfrps id init`, `rfrpc id req`, and `rfrps id issue --user`—see [`docs/examples/accounts/`](https://github.com/HuChengSheng/rfrp/tree/v0.3.1/docs/examples/accounts) and [Mixed token and mTLS](https://github.com/HuChengSheng/rfrp/blob/main/docs/configuration.md#mixed-token-and-mtls-example).
+- **Standalone device `[[grants]]`**: See [`docs/examples/mtls/`](https://github.com/HuChengSheng/rfrp/tree/v0.3.1/docs/examples/mtls) and [Device grants](https://github.com/HuChengSheng/rfrp/blob/main/docs/configuration.md#device-grants).
+- **Enterprise OIDC**: Verify signed HTTPS JWT `sub` claims—see [`docs/examples/oidc/`](https://github.com/HuChengSheng/rfrp/tree/v0.3.1/docs/examples/oidc) and [Native OIDC](https://github.com/HuChengSheng/rfrp/blob/main/docs/configuration.md#native-oidc-and-credential-helpers).
